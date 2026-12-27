@@ -5,14 +5,17 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/gurkanfikretgunak/masterfabric-go/internal/domain/journal/entity"
 	"github.com/gurkanfikretgunak/masterfabric-go/internal/infrastructure/agent"
@@ -80,9 +83,20 @@ func (h *Handler) GetCollector() *learning.Collector {
 	return h.collector
 }
 
+// adminCredentials reads the bootstrap admin account from the environment.
+// No admin account is created unless both variables are set.
+func adminCredentials() (email, password string, ok bool) {
+	email = strings.TrimSpace(strings.ToLower(os.Getenv("ADMIN_EMAIL")))
+	password = os.Getenv("ADMIN_PASSWORD")
+	return email, password, email != "" && password != ""
+}
+
 func (h *Handler) seedAdminAccount() {
-	adminEmail := "gurkansenturk@admin.com"
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte("admin123"), bcrypt.DefaultCost)
+	adminEmail, adminPassword, ok := adminCredentials()
+	if !ok {
+		return
+	}
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.DefaultCost)
 	if err != nil {
 		return
 	}
@@ -157,22 +171,42 @@ func (h *Handler) ensureTables(ctx context.Context) {
 		_, _ = h.db.Exec(ctx, q)
 	}
 
-	// Seed hardcoded admin account into DB
-	adminEmail := "gurkansenturk@admin.com"
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte("admin123"), bcrypt.DefaultCost)
-	if err == nil {
-		var exists bool
-		_ = h.db.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM journal_users WHERE email = $1)`, adminEmail).Scan(&exists)
-		if !exists {
-			_, _ = h.db.Exec(ctx,
-				`INSERT INTO journal_users (email, password_hash, is_admin, created_at, updated_at) VALUES ($1, $2, true, NOW(), NOW())`,
-				adminEmail, string(hashedPassword))
-		} else {
-			_, _ = h.db.Exec(ctx,
-				`UPDATE journal_users SET is_admin = true, password_hash = $1 WHERE email = $2`,
-				string(hashedPassword), adminEmail)
-		}
+	h.seedAdminInDB(ctx)
+}
+
+// seedAdminInDB creates the admin account from the environment, or rotates its
+// password (and revokes its sessions) when ADMIN_PASSWORD has changed.
+func (h *Handler) seedAdminInDB(ctx context.Context) {
+	adminEmail, adminPassword, ok := adminCredentials()
+	if !ok {
+		return
 	}
+
+	var userID uint
+	var currentHash string
+	err := h.db.QueryRow(ctx, `SELECT id, password_hash FROM journal_users WHERE email = $1`, adminEmail).Scan(&userID, &currentHash)
+	if err == nil && bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(adminPassword)) == nil {
+		_, _ = h.db.Exec(ctx, `UPDATE journal_users SET is_admin = true WHERE id = $1`, userID)
+		return
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
+
+	hashedPassword, hashErr := bcrypt.GenerateFromPassword([]byte(adminPassword), bcrypt.DefaultCost)
+	if hashErr != nil {
+		return
+	}
+	if err != nil {
+		_, _ = h.db.Exec(ctx,
+			`INSERT INTO journal_users (email, password_hash, is_admin, created_at, updated_at) VALUES ($1, $2, true, NOW(), NOW())`,
+			adminEmail, string(hashedPassword))
+		return
+	}
+	_, _ = h.db.Exec(ctx,
+		`UPDATE journal_users SET is_admin = true, password_hash = $1, updated_at = NOW() WHERE id = $2`,
+		string(hashedPassword), userID)
+	_, _ = h.db.Exec(ctx, `DELETE FROM active_sessions WHERE user_id = $1`, userID)
 }
 
 func generateSessionToken() string {
@@ -300,7 +334,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	emailClean := strings.TrimSpace(strings.ToLower(input.Email))
-	isAdmin := (emailClean == "gurkansenturk@admin.com")
+	isAdmin := false // admin rights are never granted through registration
 
 	if h.db != nil {
 		// Check if email exists and is active (not soft-deleted)
@@ -409,10 +443,6 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 		isAdmin = user.IsAdmin
 	}
 
-	if emailClean == "gurkansenturk@admin.com" {
-		isAdmin = true
-	}
-
 	if err := bcrypt.CompareHashAndPassword([]byte(dbPasswordHash), []byte(input.Password)); err != nil {
 		sendError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Invalid email or password")
 		return
@@ -514,10 +544,6 @@ func (h *Handler) GetProfile(w http.ResponseWriter, r *http.Request) {
 		memUsersMu.RUnlock()
 	}
 
-	if email == "gurkansenturk@admin.com" {
-		isAdmin = true
-	}
-
 	roleStr := "user"
 	if isAdmin {
 		roleStr = "admin"
@@ -562,8 +588,7 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 			for rows.Next() {
 				var u UserDTO
 				if err := rows.Scan(&u.ID, &u.Email, &u.IsAdmin, &u.CreatedAt); err == nil {
-					if u.IsAdmin || u.Email == "gurkansenturk@admin.com" {
-						u.IsAdmin = true
+					if u.IsAdmin {
 						u.Role = "admin"
 					} else {
 						u.Role = "user"
@@ -581,9 +606,6 @@ func (h *Handler) ListUsers(w http.ResponseWriter, r *http.Request) {
 	for _, u := range memUsers {
 		roleStr := "user"
 		isAdminVal := u.IsAdmin
-		if u.Email == "gurkansenturk@admin.com" {
-			isAdminVal = true
-		}
 		if isAdminVal {
 			roleStr = "admin"
 		}
